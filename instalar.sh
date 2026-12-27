@@ -42,6 +42,18 @@ Icon=accessories-camera
 Categories=Qt;AudioVideo;Video;
 StartupWMClass=org.tahoe.camara
 D
+install -m755 ~/.cache/tahoe-huella/tahoe-huella ~/.local/bin/tahoe-huella.nuevo; mv -f ~/.local/bin/tahoe-huella{.nuevo,}
+cat > ~/.local/share/applications/org.tahoe.huella.desktop <<D
+[Desktop Entry]
+Type=Application
+Name=Huella
+Comment=Registrar y probar dedos en el lector
+Keywords=huella;dedo;touch id;lector;fingerprint;
+Exec=$HOME/.local/bin/tahoe-huella
+Icon=fingerprint-gui
+Categories=Qt;Settings;
+StartupWMClass=org.tahoe.huella
+D
 cat > ~/.local/share/applications/org.tahoe.finder.desktop <<D
 [Desktop Entry]
 Type=Application

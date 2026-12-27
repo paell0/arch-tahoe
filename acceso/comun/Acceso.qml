@@ -12,6 +12,7 @@ Item {
     property bool siempre: false      // campo siempre a la vista (inicio de sesión)
     property bool libre: false        // ya autenticado sin contraseña: basta con pulsar
     property bool mayus: false
+    property bool huella: false       // hay un lector esperando el dedo
     property int bateria: -1
     property bool cargando: false
     property string teclado
@@ -29,6 +30,7 @@ Item {
     function dormir() { if (!m_viva) return; m_viva = false; campo.clear(); dormida() }
     function borrar() { campo.clear() }
     function fallo(texto) { ocupado = false; campo.clear(); aviso = texto; temblor.restart(); quitar.restart(); campo.forceActiveFocus() }
+    function avisar(texto) { aviso = texto; quitar.restart() }
     function pedirFoco() { campo.forceActiveFocus() }
 
     Timer { id: reposo; interval: 10000; onTriggered: if (!campo.text && !a.ocupado) a.dormir() }
@@ -94,7 +96,7 @@ Item {
     Column {
         id: quien
         anchors.horizontalCenter: parent.horizontalCenter; spacing: 9
-        y: a.height - height - (a.siempre ? 132 : 72)
+        y: a.height - height - (a.siempre ? 105 : 45)
         Item {
             width: 62; height: 62; anchors.horizontalCenter: parent.horizontalCenter
             Rectangle { id: disco; anchors.fill: parent; radius: 31; layer.enabled: true
@@ -143,8 +145,9 @@ Item {
                 NumberAnimation { target: giro; property: "x"; to: 0; duration: 60 } }
             transform: Translate { id: giro }
         }
-        Text { anchors.horizontalCenter: parent.horizontalCenter; height: 18; color: "white"; textFormat: Text.PlainText; font { family: "Inter"; pixelSize: 13; weight: Font.Medium }
-            text: a.aviso || (a.mayus && a.despierta ? "Bloq Mayús está activado" : "") }
+        // Con ancho fijo la columna le guarda el sitio aunque esté vacío, y nada salta al aparecer
+        Text { anchors.horizontalCenter: parent.horizontalCenter; width: Math.max(226, implicitWidth); height: 18; horizontalAlignment: Text.AlignHCenter; color: "white"; textFormat: Text.PlainText; font { family: "Inter"; pixelSize: 13; weight: Font.Medium }
+            text: a.aviso || (!a.despierta ? "" : a.mayus ? "Bloq Mayús está activado" : a.huella && !a.libre && !a.ocupado ? "Usa el lector de huellas" : "") }
     }
 
     // Reposo, reiniciar, apagar

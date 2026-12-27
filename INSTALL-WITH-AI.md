@@ -54,6 +54,7 @@ Summarise the result and your plan, and wait for me to say yes.
 - Only if I use plasma-login-manager 6.8: the login screen. If I use SDDM or another one, leave it alone.
 - Only if I have AirPods: the Bluetooth Experimental option.
 - Only if this is a laptop and I want alarms that wake it: `tahoe-despertar`.
+- Only if my fingerprint reader is the ELAN `04f3:0c4c`: `acceso/huella` (read its section in `LEEME.md`). For any other reader, `fprintd` is enough. Test the sudo change with another root terminal open.
 - Leave out unless I ask: `lector-sd` and `sin-chip-bios.conf`.
 
 Don't run `arranque/instalar.sh`. It changes the initramfs and assumes systemd-boot, an LTS kernel and files that only exist on the author's machine. If I want that boot screen, we'll look at it separately.

@@ -54,6 +54,7 @@ Resúmeme el resultado y tu plan, y espera a que te diga que sí.
 - Solo si uso plasma-login-manager 6.8: la pantalla de inicio de sesión. Si uso SDDM u otra, déjala como está.
 - Solo si tengo AirPods: la opción Experimental de Bluetooth.
 - Solo si es un portátil y quiero alarmas que lo despierten: `tahoe-despertar`.
+- Solo si mi lector de huellas es el ELAN `04f3:0c4c`: `acceso/huella` (lee su sección en `LEEME.md`). Con otro lector basta con `fprintd`. Prueba el cambio de sudo con otra terminal de root abierta.
 - Fuera, salvo que lo pida: `lector-sd` y `sin-chip-bios.conf`.
 
 No ejecutes `arranque/instalar.sh`. Cambia el initramfs y da por hechos systemd-boot, un núcleo LTS y archivos que solo tiene el equipo del autor. Si quiero esa pantalla de arranque, lo vemos aparte.

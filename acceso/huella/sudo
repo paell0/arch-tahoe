@@ -1,0 +1,9 @@
+#%PAM-1.0
+# Huella primero, solo desde una terminal: tres intentos y 10 segundos; después, la contraseña de siempre.
+# Por SSH pam_fprintd no actúa. Sin terminal (scripts, sudo -S) se salta. Va en /etc/pam.d/sudo.
+-auth		[success=ignore default=1]	pam_succeed_if.so quiet tty =~ /dev/*
+-auth		sufficient	pam_fprintd.so max-tries=3 timeout=10
+auth		include		system-auth
+account		include		system-auth
+session		include		system-auth
+session		optional	pam_systemd.so class=none

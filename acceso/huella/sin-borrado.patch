@@ -1,0 +1,1054 @@
+diff --git a/data/autosuspend.hwdb b/data/autosuspend.hwdb
+index 31a2b23..c889530 100644
+--- a/data/autosuspend.hwdb
++++ b/data/autosuspend.hwdb
+@@ -182,11 +182,7 @@ usb:v04F3p0CB6*
+  ID_PERSIST=0
+ 
+ # Supported by libfprint driver elanmoc2
+-usb:v04F3p0C00*
+ usb:v04F3p0C4C*
+-usb:v04F3p0C5E*
+-usb:v04F3p0C7C*
+-usb:v04F3p0C90*
+  ID_AUTOSUSPEND=1
+  ID_PERSIST=0
+ 
+diff --git a/libfprint/drivers/elanmoc2/elanmoc2.c b/libfprint/drivers/elanmoc2/elanmoc2.c
+index b8cdaef..e201221 100644
+--- a/libfprint/drivers/elanmoc2/elanmoc2.c
++++ b/libfprint/drivers/elanmoc2/elanmoc2.c
+@@ -52,6 +52,11 @@ struct _FpiDeviceElanMoC2
+   GPtrArray   *list_result;
+ 
+   // Enroll
++  gint64       last_miss; /* monotonic time of the last failed identify */
++  guint        bad_reads; /* unusable reads in a row in this identify */
++  unsigned int enroll_slot;
++  unsigned int enroll_slot_tries;
++  unsigned int delete_slot_tries;
+   int      enroll_stage;
+   FpPrint *enroll_print;
+ };
+@@ -85,6 +90,8 @@ elanmoc2_cmd_usb_callback (FpiUsbTransfer *transfer,
+ 
+   if (error)
+     {
++      /* A failed or cancelled send must not leave a command in flight */
++      self->in_flight_cmd = NULL;
+       fpi_ssm_mark_failed (g_steal_pointer (&self->ssm),
+                            g_steal_pointer (&error));
+       return;
+@@ -241,13 +248,14 @@ elanmoc2_get_user_id_string (FpiDeviceElanMoC2 *self,
+   guint max_len = MIN (elanmoc2_get_user_id_max_length (self),
+                        g_bytes_get_size (finger_info_response) - offset);
+ 
+-  g_byte_array_set_size (user_id, max_len);
++  g_byte_array_set_size (user_id, max_len + 1);
+ 
+   /* The string must be copied since the input data is not guaranteed to be
+    * null-terminated */
+   const guint8 *data = g_bytes_get_data (finger_info_response, NULL);
+   memcpy (user_id->data, &data[offset], max_len);
+   user_id->data[max_len] = '\0';
++  g_byte_array_set_size (user_id, max_len);
+ 
+   return g_byte_array_free_to_bytes (user_id);
+ }
+@@ -293,33 +301,151 @@ elanmoc2_print_new_from_finger_info (FpiDeviceElanMoC2 *self,
+   return g_steal_pointer (&print);
+ }
+ 
+-static void
+-elanmoc2_cancel (FpDevice *device)
++/* The sensor never replies to the abort command (checked on 04f3:0c4c, firmware
++ * 3.4), so it is sent on its own, outside the command state machine: waiting
++ * for a reply leaves a read pending that swallows the reply to the next
++ * command. From github.com/wateenellende/hp-elan-0c00-linux. */
++static FpiUsbTransfer *
++elanmoc2_abort_transfer_new (FpDevice *device)
+ {
+   FpiDeviceElanMoC2 *self = FPI_DEVICE_ELANMOC2 (device);
+ 
++  g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self, &cmd_abort);
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++
++  transfer->short_is_error = TRUE;
++  fpi_usb_transfer_fill_bulk_full (transfer,
++                                   ELANMOC2_EP_CMD_OUT,
++                                   g_byte_array_steal (buffer_out, NULL),
++                                   cmd_abort.out_len,
++                                   g_free);
++  return transfer;
++}
++
++static void
++elanmoc2_abort_callback (FpiUsbTransfer *transfer,
++                         FpDevice       *device,
++                         gpointer        user_data,
++                         GError         *error)
++{
++  if (error)
++    {
++      fp_info ("Failed to send abort command: %s", error->message);
++      g_error_free (error);
++    }
++}
++
++static void
++elanmoc2_cancel (FpDevice *device)
++{
+   fp_info ("Cancelling any ongoing requests");
+ 
+-  g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self, &cmd_abort);
+-  elanmoc2_cmd_transceive (device, &cmd_abort, buffer_out);
++  fpi_usb_transfer_submit (elanmoc2_abort_transfer_new (device),
++                           ELANMOC2_USB_SEND_TIMEOUT,
++                           NULL,
++                           elanmoc2_abort_callback,
++                           NULL);
++}
++
++/* Short synchronous exchange, only used while opening the device */
++static gboolean
++elanmoc2_exchange_sync (GUsbDevice *usb, guint8 *cmd, gsize len,
++                        guint8 *reply, GError **error)
++{
++  gsize done = 0;
++
++  if (!g_usb_device_bulk_transfer (usb, ELANMOC2_EP_CMD_OUT, cmd, len, &done,
++                                   ELANMOC2_USB_SEND_TIMEOUT, NULL, error) ||
++      !g_usb_device_bulk_transfer (usb, ELANMOC2_EP_CMD_IN, reply, 2, &done,
++                                   ELANMOC2_USB_SEND_TIMEOUT, NULL, error))
++    return FALSE;
++  if (done != 2 || reply[0] != 0x40)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                           "Unexpected reply while starting the sensor");
++      return FALSE;
++    }
++  return TRUE;
++}
++
++/* Same start sequence as the vendor driver: wait until the sensor is
++ * calibrated, then select the normal mode. */
++static gboolean
++elanmoc2_start_sensor (GUsbDevice *usb, GError **error)
++{
++  guint8 abort_cmd[] = { 0x40, 0xff, 0x02 };
++  guint8 status_cmd[] = { 0x40, 0xff, 0x00 };
++  guint8 mode_cmd[] = { 0x40, 0xff, 0x14, 0x00 };
++  guint8 reply[64] = { 0 };
++  gsize done = 0;
++
++  /* End whatever a previous user left running and drop its late replies */
++  if (!g_usb_device_bulk_transfer (usb, ELANMOC2_EP_CMD_OUT, abort_cmd,
++                                   sizeof (abort_cmd), &done,
++                                   ELANMOC2_USB_SEND_TIMEOUT, NULL, error))
++    return FALSE;
++  while (g_usb_device_bulk_transfer (usb, ELANMOC2_EP_MOC_CMD_IN, reply,
++                                     sizeof (reply), &done, 20, NULL, NULL) &&
++         done > 0)
++    ;
++  while (g_usb_device_bulk_transfer (usb, ELANMOC2_EP_CMD_IN, reply,
++                                     sizeof (reply), &done, 20, NULL, NULL) &&
++         done > 0)
++    ;
++
++  for (int i = 0; ; i++)
++    {
++      if (!elanmoc2_exchange_sync (usb, status_cmd, sizeof (status_cmd),
++                                   reply, error))
++        return FALSE;
++      if (reply[1] != 0x01 || i >= 50)
++        break;
++      g_usleep (30 * 1000);
++    }
++  fp_info ("Sensor calibration status %02x", reply[1]);
++
++  if (!elanmoc2_exchange_sync (usb, mode_cmd, sizeof (mode_cmd), reply, error))
++    return FALSE;
++  fp_info ("Sensor mode reply %02x", reply[1]);
++  return TRUE;
+ }
+ 
+ static void
+ elanmoc2_open (FpDevice *device)
+ {
+   g_autoptr(GError) error = NULL;
+-  FpiDeviceElanMoC2 *self;
++  FpiDeviceElanMoC2 *self = FPI_DEVICE_ELANMOC2 (device);
++  GUsbDevice *usb = fpi_device_get_usb_device (device);
+ 
+-  if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+-    return fpi_device_open_complete (device, g_steal_pointer (&error));
++  self->dev_type = fpi_device_get_driver_data (device);
+ 
+-  if (!g_usb_device_claim_interface (
+-        fpi_device_get_usb_device (FP_DEVICE (device)), 0, 0, &error))
+-    return fpi_device_open_complete (device, g_steal_pointer (&error));
++  /* The recorded sessions used by the tests start with a reset */
++  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++    {
++      if (g_usb_device_reset (usb, &error))
++        g_usb_device_claim_interface (usb, 0, 0, &error);
++      fpi_device_open_complete (device, g_steal_pointer (&error));
++      return;
++    }
+ 
+-  self = FPI_DEVICE_ELANMOC2 (device);
+-  self->dev_type = fpi_device_get_driver_data (FP_DEVICE (device));
+-  fpi_device_open_complete (device, NULL);
++  /* A reset makes the sensor calibrate again, and the finger is often already
++   * on it at this point. Reset only when the sensor does not answer. */
++  if (!g_usb_device_claim_interface (usb, 0, 0, &error))
++    {
++      fpi_device_open_complete (device, g_steal_pointer (&error));
++      return;
++    }
++  if (!elanmoc2_start_sensor (usb, &error))
++    {
++      fp_info ("Sensor did not start (%s), resetting it", error->message);
++      g_clear_error (&error);
++      g_usb_device_release_interface (usb, 0, 0, NULL);
++      if (g_usb_device_reset (usb, &error) &&
++          g_usb_device_claim_interface (usb, 0, 0, &error) &&
++          !elanmoc2_start_sensor (usb, &error))
++        g_usb_device_release_interface (usb, 0, 0, NULL);
++    }
++  fpi_device_open_complete (device, g_steal_pointer (&error));
+ }
+ 
+ static void
+@@ -328,7 +454,15 @@ elanmoc2_close (FpDevice *device)
+   g_autoptr(GError) error = NULL;
+ 
+   fp_info ("Closing device");
+-  elanmoc2_cancel (device);
++  /* Synchronous, so that it is sent before the interface is released */
++  g_autoptr(FpiUsbTransfer) transfer = elanmoc2_abort_transfer_new (device);
++  if (!fpi_usb_transfer_submit_sync (transfer, ELANMOC2_USB_SEND_TIMEOUT,
++                                     &error))
++    {
++      fp_info ("Failed to send abort command: %s", error->message);
++      g_clear_error (&error);
++    }
++
+   g_usb_device_release_interface (fpi_device_get_usb_device (FP_DEVICE (device)),
+                                   0, 0, &error);
+   fpi_device_close_complete (device, g_steal_pointer (&error));
+@@ -432,7 +566,9 @@ elanmoc2_get_finger_error (GBytes *buffer_in, gboolean *out_can_retry)
+ 
+     case ELANMOC2_RESP_NOT_ENOUGH_SURFACE:
+       *out_can_retry = TRUE;
+-      return fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
++      /* Not REMOVE_FINGER: that one is for a dirty sensor, and the user has
++       * to do something different here. */
++      return fpi_device_retry_new_msg (FP_DEVICE_RETRY_TOO_SHORT,
+                                        "Press your finger slightly harder on "
+                                        "the sensor");
+ 
+@@ -454,6 +590,72 @@ elanmoc2_get_finger_error (GBytes *buffer_in, gboolean *out_can_retry)
+     }
+ }
+ 
++/* The number stored with an enrolled print and the one the sensor reports when
++ * identifying it can differ, so only the user ID is compared. */
++static gboolean
++elanmoc2_print_same_user_id (FpPrint *a, FpPrint *b)
++{
++  g_autoptr(GVariant) data_a = NULL;
++  g_autoptr(GVariant) data_b = NULL;
++  g_autoptr(GVariant) user_id_a = NULL;
++  g_autoptr(GVariant) user_id_b = NULL;
++
++  g_object_get (a, "fpi-data", &data_a, NULL);
++  g_object_get (b, "fpi-data", &data_b, NULL);
++
++  if (data_a == NULL || data_b == NULL ||
++      !g_variant_check_format_string (data_a, "(y@ay)", FALSE) ||
++      !g_variant_check_format_string (data_b, "(y@ay)", FALSE))
++    return FALSE;
++
++  g_variant_get (data_a, "(y@ay)", NULL, &user_id_a);
++  g_variant_get (data_b, "(y@ay)", NULL, &user_id_b);
++
++  return g_variant_equal (user_id_a, user_id_b);
++}
++
++/* Prints enrolled by Windows carry the binary SID of the account instead of a
++ * libfprint user ID. They count only when the caller asked for that very SID,
++ * that is, when somebody linked the account on this system. */
++static FpPrint *
++elanmoc2_linked_windows_print (FpDevice *device, guint8 finger_id,
++                               const guint8 *info, gsize info_len)
++{
++  g_autoptr(FpPrint) print = NULL;
++  gsize sid_len;
++
++  /* Revision 1, number of sub-authorities, authority 5 (Windows NT) */
++  if (info_len < 10 || info[2] != 0x01 || info[3] == 0 || info[3] > 15 ||
++      info[9] != 0x05)
++    return NULL;
++  sid_len = 8 + 4 * info[3];
++  if (info_len < 2 + sid_len)
++    return NULL;
++
++  print = g_object_ref_sink (
++    elanmoc2_print_new_with_user_id (FPI_DEVICE_ELANMOC2 (device), finger_id,
++                                     sid_len, &info[2]));
++
++  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
++    {
++      FpPrint *wanted = NULL;
++
++      fpi_device_get_verify_data (device, &wanted);
++      if (elanmoc2_print_same_user_id (wanted, print))
++        return g_steal_pointer (&print);
++    }
++  else
++    {
++      GPtrArray *gallery = NULL;
++
++      fpi_device_get_identify_data (device, &gallery);
++      for (guint i = 0; gallery != NULL && i < gallery->len; i++)
++        if (elanmoc2_print_same_user_id (g_ptr_array_index (gallery, i), print))
++          return g_steal_pointer (&print);
++    }
++  return NULL;
++}
++
+ static void
+ elanmoc2_identify_verify_complete (FpDevice *device, GError *error)
+ {
+@@ -491,7 +693,7 @@ elanmoc2_identify_verify_report (FpDevice *device, FpPrint *print,
+           for (int i = 0; i < gallery->len; i++)
+             {
+               FpPrint *to_match = g_ptr_array_index (gallery, i);
+-              if (fp_print_equal (to_match, print))
++              if (elanmoc2_print_same_user_id (to_match, print))
+                 {
+                   fp_info ("Identify: finger matches");
+                   fpi_device_identify_report (device,
+@@ -503,19 +705,21 @@ elanmoc2_identify_verify_report (FpDevice *device, FpPrint *print,
+             }
+           fp_info ("Identify: no match");
+         }
+-      fpi_device_identify_report (device, NULL, print, *error);
++      fpi_device_identify_report (device, NULL, print,
++                                  g_steal_pointer (error));
+       return TRUE;
+     }
+   else
+     {
+-      FpiMatchResult result = FPI_MATCH_FAIL;
++      /* A retry is neither a match nor a mismatch */
++      FpiMatchResult result = *error != NULL ? FPI_MATCH_ERROR : FPI_MATCH_FAIL;
+       if (print != NULL)
+         {
+           FpPrint *to_match = NULL;
+           fpi_device_get_verify_data (device, &to_match);
+           g_assert_nonnull (to_match);
+ 
+-          if (fp_print_equal (to_match, print))
++          if (elanmoc2_print_same_user_id (to_match, print))
+             {
+               fp_info ("Verify: finger matches");
+               result = FPI_MATCH_SUCCESS;
+@@ -526,7 +730,8 @@ elanmoc2_identify_verify_report (FpDevice *device, FpPrint *print,
+               print = NULL;
+             }
+         }
+-      fpi_device_verify_report (device, result, print, *error);
++      fpi_device_verify_report (device, result, print,
++                                g_steal_pointer (error));
+       return result != FPI_MATCH_FAIL;
+     }
+ }
+@@ -581,7 +786,14 @@ elanmoc2_identify_run_state (FpiSsm *ssm, FpDevice *device)
+             fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+             break;
+           }
+-        fpi_ssm_next_state (ssm);
++
++        /* Callers start again right after a failed attempt. Leave time to lift
++         * the finger, or the sensor reads it half way and fails again. */
++        gint64 since = (g_get_monotonic_time () - self->last_miss) / 1000;
++        if (self->last_miss != 0 && since < ELANMOC2_ENROLL_PAUSE)
++          fpi_ssm_next_state_delayed (ssm, ELANMOC2_ENROLL_PAUSE - since);
++        else
++          fpi_ssm_next_state (ssm);
+         break;
+       }
+ 
+@@ -602,15 +814,40 @@ elanmoc2_identify_run_state (FpiSsm *ssm, FpDevice *device)
+     case IDENTIFY_GET_FINGER_INFO: {
+         g_assert_nonnull (buffer_in);
+         fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
++        g_assert (data_in_len >= 2);
++        self->last_miss = (data_in[1] & 0xF0) != 0 ? g_get_monotonic_time () : 0;
++        if (data_in[1] == ELANMOC2_RESP_NOT_ENROLLED)
++          {
++            /* An ordinary "no match", not a device error */
++            fp_info ("Finger not recognized by the sensor");
++            elanmoc2_identify_verify_report (device, NULL, &error);
++            elanmoc2_identify_verify_complete (device, NULL);
++            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
++            break;
++          }
++
+         gboolean can_retry = FALSE;
+         error = elanmoc2_get_finger_error (buffer_in, &can_retry);
+         if (error != NULL)
+           {
+             fp_info ("Identify failed: %s", error->message);
++            /* A finger that is still landing or leaving is read as dirty or
++             * partial. Nothing was compared, so just read again, and complain
++             * only when it keeps happening. */
++            if (can_retry && ++self->bad_reads < ELANMOC2_QUIET_READS)
++              {
++                fpi_device_report_finger_status (device,
++                                                 FP_FINGER_STATUS_NONE);
++                fpi_ssm_jump_to_state (ssm, IDENTIFY_GET_NUM_ENROLLED);
++                break;
++              }
+             if (can_retry)
+               {
++                /* The report takes ownership of the error, and only one report
++                 * is allowed per action: finish and let the caller retry. */
+                 elanmoc2_identify_verify_report (device, NULL, &error);
+-                fpi_ssm_jump_to_state (ssm, IDENTIFY_IDENTIFY);
++                elanmoc2_identify_verify_complete (device, NULL);
++                fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+               }
+             else
+               {
+@@ -639,7 +876,8 @@ elanmoc2_identify_run_state (FpiSsm *ssm, FpDevice *device)
+           }
+         g_assert (buffer_out->len >= 4);
+         buffer_out->data[3] = self->print_index;
+-        elanmoc2_cmd_transceive (device, &cmd_finger_info, buffer_out);
++        elanmoc2_cmd_transceive_full (device, &cmd_finger_info, buffer_out,
++                                      FALSE);
+         break;
+       }
+ 
+@@ -647,6 +885,31 @@ elanmoc2_identify_run_state (FpiSsm *ssm, FpDevice *device)
+         fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+ 
+         g_assert_nonnull (buffer_in);
++        if (data_in_len < 2 + strlen (ELANMOC2_USER_ID_PREFIX) ||
++            memcmp (&data_in[2], ELANMOC2_USER_ID_PREFIX,
++                    strlen (ELANMOC2_USER_ID_PREFIX)) != 0)
++          {
++            g_autoptr(FpPrint) linked =
++              elanmoc2_linked_windows_print (device, self->print_index,
++                                             data_in, data_in_len);
++
++            if (linked != NULL)
++              {
++                fp_info ("Finger %d belongs to the linked Windows account",
++                         self->print_index);
++                elanmoc2_identify_verify_report (device, linked, &error);
++                elanmoc2_identify_verify_complete (device, NULL);
++                fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
++                break;
++              }
++            /* Known to the sensor but not enrolled by libfprint. The print is
++             * not reported, or fprintd would try to delete it. */
++            fp_info ("No information for finger %d", self->print_index);
++            elanmoc2_identify_verify_report (device, NULL, &error);
++            elanmoc2_identify_verify_complete (device, NULL);
++            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
++            break;
++          }
+         g_autoptr(FpPrint) print =
+           elanmoc2_print_new_from_finger_info (self,
+                                                self->print_index,
+@@ -675,6 +938,7 @@ elanmoc2_identify_verify (FpDevice *device)
+   self->ssm = fpi_ssm_new (device, elanmoc2_identify_run_state,
+                            IDENTIFY_NUM_STATES);
+   self->enrolled_num_retries = 0;
++  self->bad_reads = 0;
+   fpi_ssm_start (self->ssm, elanmoc2_ssm_completed_callback);
+ }
+ 
+@@ -734,6 +998,9 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+         g_assert (data_in_len >= 2);
+         self->enrolled_num = data_in[1];
+ 
++        self->enroll_slot = self->enrolled_num % ELANMOC2_MAX_PRINTS;
++        self->enroll_slot_tries = 0;
++
+         if (self->enrolled_num >= ELANMOC2_MAX_PRINTS)
+           {
+             fp_info ("Can't enroll, sensor storage is full");
+@@ -744,152 +1011,58 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+                                         g_steal_pointer (&error));
+             fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+           }
+-        else if (self->enrolled_num == 0)
+-          {
+-            fp_info ("Enrolled count is 0, proceeding with enroll stage");
+-            fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
+-          }
+         else
+           {
+-            fp_info ("Fingers enrolled: %d, need to check for re-enroll",
++            /* Whether the finger is already known has been checked by the
++             * caller, and it is checked again before the commit. */
++            fp_info ("Fingers enrolled: %d, proceeding with enroll stage",
+                      self->enrolled_num);
+-            fpi_ssm_next_state (ssm);
++            fpi_ssm_jump_to_state (ssm, ENROLL_QUERY_SLOT);
+           }
+         break;
+       }
+ 
+-    case ENROLL_EARLY_REENROLL_CHECK: {
+-        g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self,
+-                                                                 &cmd_identify);
+-        if (buffer_out == NULL)
+-          {
+-            fpi_ssm_next_state (ssm);
+-            break;
+-          }
+-        elanmoc2_cmd_transceive (device, &cmd_identify, buffer_out);
+-        fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
+-        fp_info ("Sent identification request");
++    /* The new print goes to slot "enrolled_num". Make sure that no other
++     * system is using it before writing anything. */
++    case ENROLL_QUERY_SLOT: {
++        fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
++        g_autoptr(GByteArray) buffer_out =
++          elanmoc2_prepare_cmd (self, &cmd_finger_info);
++        g_assert (buffer_out != NULL && buffer_out->len >= 4);
++        buffer_out->data[3] = self->enroll_slot;
++        elanmoc2_cmd_transceive_full (device, &cmd_finger_info, buffer_out,
++                                      FALSE);
+         break;
+       }
+ 
+-    case ENROLL_GET_ENROLLED_FINGER_INFO: {
+-        fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
++    case ENROLL_CHECK_SLOT: {
++        /* The sensor answers "40 ff" (no data) for slots without readable
++         * information, which includes the free ones. */
++        gboolean no_data = data_in_len == 2 && data_in[1] == 0xff;
++        gboolean usable = no_data || data_in_len == cmd_finger_info.in_len;
+ 
+-        g_assert_nonnull (data_in);
+-        g_assert (g_bytes_get_size (buffer_in) >= 2);
+-
+-        /* Not enrolled - skip to enroll stage */
+-        if (data_in[1] == ELANMOC2_RESP_NOT_ENROLLED)
+-          {
+-            fp_info ("Finger not enrolled, proceeding with enroll stage");
+-            fpi_device_enroll_progress (device, self->enroll_stage, NULL,
+-                                        NULL);
+-            fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
+-            break;
+-          }
++        if (!no_data)
++          for (gsize i = 2; i < data_in_len; i++)
++            usable = usable && data_in[i] == 0;
+ 
+-        /* Identification failed (i.e. dirty) - retry */
+-        gboolean can_retry = FALSE;
+-        error = elanmoc2_get_finger_error (buffer_in, &can_retry);
+-        if (error != NULL)
++        if (!usable)
+           {
+-            fp_info ("Identify failed: %s", error->message);
+-            if (can_retry)
+-              {
+-                fpi_device_enroll_progress (device, self->enroll_stage, NULL,
+-                                            g_steal_pointer (&error));
+-                fpi_ssm_jump_to_state (ssm, ENROLL_EARLY_REENROLL_CHECK);
+-              }
+-            else
++            /* Deleting leaves gaps, so the slot after the last one counted may
++             * hold a print, ours or not. Never write over it. */
++            if (++self->enroll_slot_tries >= ELANMOC2_MAX_PRINTS)
+               {
+                 fpi_device_enroll_complete (device, NULL,
+-                                            g_steal_pointer (&error));
++                                            fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
+                 fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+-                self->enroll_print = NULL;
++                break;
+               }
++            fp_info ("Slot %d is in use, trying the next one",
++                     self->enroll_slot);
++            self->enroll_slot = (self->enroll_slot + 1) % ELANMOC2_MAX_PRINTS;
++            fpi_ssm_jump_to_state (ssm, ENROLL_QUERY_SLOT);
+             break;
+           }
+-
+-        /* Finger already enrolled - fetch finger info for deletion */
+-        self->print_index = data_in[1];
+-        fp_info ("Finger enrolled as %d; fetching finger info",
+-                 self->print_index);
+-        g_autoptr(GByteArray) buffer_out =
+-          elanmoc2_prepare_cmd (self, &cmd_finger_info);
+-        if (buffer_out == NULL)
+-          {
+-            fpi_ssm_next_state (ssm);
+-            break;
+-          }
+-        g_assert (buffer_out->len >= 4);
+-        buffer_out->data[3] = self->print_index;
+-        elanmoc2_cmd_transceive (device, &cmd_finger_info, buffer_out);
+-        break;
+-      }
+-
+-    case ENROLL_ATTEMPT_DELETE: {
+-        fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+-        fp_info ("Deleting enrolled finger %d", self->print_index);
+-        g_assert_nonnull (buffer_in);
+-
+-        /* Attempt to delete the finger */
+-        g_autoptr(GBytes) user_id =
+-          elanmoc2_get_user_id_string (self, buffer_in);
+-        g_autoptr(GByteArray) buffer_out =
+-          elanmoc2_prepare_cmd (self, &cmd_delete);
+-        if (buffer_out == NULL)
+-          {
+-            fpi_ssm_next_state (ssm);
+-            break;
+-          }
+-        gsize user_id_bytes = MIN (cmd_delete.out_len - 4,
+-                                   ELANMOC2_USER_ID_MAX_LEN);
+-        g_assert (buffer_out->len >= 4 + user_id_bytes);
+-        buffer_out->data[3] = 0xf0 | (self->print_index + 5);
+-        memcpy (&buffer_out->data[4],
+-                g_bytes_get_data (user_id, NULL),
+-                user_id_bytes);
+-        elanmoc2_cmd_transceive (device, &cmd_delete, buffer_out);
+-
+-        break;
+-      }
+-
+-    case ENROLL_CHECK_DELETED: {
+-        g_assert_nonnull (data_in);
+-        g_assert (g_bytes_get_size (buffer_in) >= 2);
+-
+-        if (data_in[1] != 0)
+-          {
+-            fp_info ("Failed to delete finger %d, wiping sensor",
+-                     self->print_index);
+-            fpi_ssm_jump_to_state (ssm, ENROLL_WIPE_SENSOR);
+-          }
+-        else
+-          {
+-            fp_info ("Finger %d deleted, proceeding with enroll stage",
+-                     self->print_index);
+-            self->enrolled_num--;
+-            fpi_device_enroll_progress (device, self->enroll_stage, NULL,
+-                                        NULL);
+-            fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
+-          }
+-        break;
+-      }
+-
+-    case ENROLL_WIPE_SENSOR: {
+-        g_autoptr(GByteArray) buffer_out =
+-          elanmoc2_prepare_cmd (self, &cmd_wipe_sensor);
+-        if (buffer_out == NULL)
+-          {
+-            fpi_ssm_next_state (ssm);
+-            break;
+-          }
+-        elanmoc2_cmd_transceive (device, &cmd_wipe_sensor, buffer_out);
+-        self->enrolled_num = 0;
+-        self->print_index = 0;
+-        fp_info (
+-          "Wipe sensor command sent - next operation will take a while");
+-        fpi_ssm_next_state (ssm);
++        fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
+         break;
+       }
+ 
+@@ -902,7 +1075,7 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+             break;
+           }
+         g_assert (buffer_out->len >= 7);
+-        buffer_out->data[3] = self->enrolled_num;
++        buffer_out->data[3] = self->enroll_slot;
+         buffer_out->data[4] = ELANMOC2_ENROLL_TIMES;
+         buffer_out->data[5] = self->enroll_stage;
+         buffer_out->data[6] = 0;
+@@ -919,6 +1092,23 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+         g_assert_nonnull (data_in);
+         g_assert (g_bytes_get_size (buffer_in) >= 2);
+ 
++        if (data_in[1] == 0xff && self->enroll_stage == 0)
++          {
++            /* Slot refused, without waiting for a finger: try the next one */
++            fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
++            if (++self->enroll_slot_tries >= ELANMOC2_MAX_PRINTS)
++              {
++                fpi_device_enroll_complete (device, NULL,
++                                            fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
++                fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
++                break;
++              }
++            fp_info ("Slot %d refused, trying the next one", self->enroll_slot);
++            self->enroll_slot = (self->enroll_slot + 1) % ELANMOC2_MAX_PRINTS;
++            fpi_ssm_jump_to_state (ssm, ENROLL_QUERY_SLOT);
++            break;
++          }
++
+         if (data_in[1] == 0)
+           {
+             /* Stage okay */
+@@ -945,9 +1135,9 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+                   {
+                     /* Not enrolled is a fatal error for "identify" but not for
+                      * "enroll" */
+-                    error->domain = FP_DEVICE_RETRY;
+-                    error->code = FP_DEVICE_RETRY_TOO_SHORT;
+-                    can_retry = FALSE;
++                    g_clear_error (&error);
++                    error = fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL);
++                    can_retry = TRUE;
+                   }
+                 if (can_retry)
+                   {
+@@ -959,6 +1149,7 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+                     fpi_device_enroll_complete (device, NULL,
+                                                 g_steal_pointer (&error));
+                     fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
++                    break;
+                   }
+               }
+             else
+@@ -966,8 +1157,12 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+                 fp_info ("Enroll stage failed for unknown reasons");
+               }
+           }
++        /* Leave time to lift the finger: a capture taken meanwhile is reported
++         * as dirty or partial. */
+         fp_info ("Performing another enroll");
+-        fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
++        fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
++        fpi_ssm_jump_to_state_delayed (ssm, ENROLL_ENROLL,
++                                       ELANMOC2_ENROLL_PAUSE);
+         break;
+       }
+ 
+@@ -991,20 +1186,13 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+         g_assert_nonnull (data_in);
+         g_assert (g_bytes_get_size (buffer_in) >= 2);
+ 
++        /* Enrolling a finger again under another name widens the area that the
++         * sensor knows. The commit goes to a free slot, so the other print is
++         * left alone, and the sensor may still refuse it. */
+         if (data_in[1] != 0)
+-          {
+-            fp_info ("Finger is already enrolled at position %d, cannot commit",
+-                     data_in[2]);
+-            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_DUPLICATE,
+-                                              "Finger is already enrolled");
+-            fpi_device_enroll_complete (device, NULL,
+-                                        g_steal_pointer (&error));
+-            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+-            self->enroll_print = NULL;
+-            break;
+-          }
+-
+-        fp_info ("Finger is not enrolled, committing");
++          fp_info ("Finger looks like an enrolled one, committing anyway");
++        else
++          fp_info ("Finger is not enrolled, committing");
+         g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self,
+                                                                  &cmd_commit);
+         if (buffer_out == NULL)
+@@ -1014,11 +1202,11 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+           }
+         g_autofree gchar *user_id = fpi_print_generate_user_id (
+           self->enroll_print);
+-        elanmoc2_print_set_data (self->enroll_print, self->enrolled_num,
++        elanmoc2_print_set_data (self->enroll_print, self->enroll_slot,
+                                  strlen (user_id), (guint8 *) user_id);
+ 
+         g_assert (buffer_out->len == cmd_commit.out_len);
+-        buffer_out->data[3] = 0xf0 | (self->enrolled_num + 5);
++        buffer_out->data[3] = 0xf0 | (self->enroll_slot + 5);
+         strncpy ((gchar *) &buffer_out->data[4], user_id, cmd_commit.out_len - 4);
+         elanmoc2_cmd_transceive (device, &cmd_commit, buffer_out);
+         fp_info ("Commit command sent");
+@@ -1037,9 +1225,8 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+             error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                               "Failed to store fingerprint for "
+                                               "unknown reasons");
+-            fpi_device_enroll_complete (device, NULL, error);
+-            fpi_ssm_mark_failed (g_steal_pointer (&self->ssm),
+-                                 g_steal_pointer (&error));
++            fpi_device_enroll_complete (device, NULL, g_steal_pointer (&error));
++            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+           }
+         else
+           {
+@@ -1070,87 +1257,88 @@ elanmoc2_enroll (FpDevice *device)
+   fpi_ssm_start (self->ssm, elanmoc2_enroll_ssm_completed_callback);
+ }
+ 
++/* The sensor deletes a print only when both its slot and its user ID match; a
++ * wrong slot is refused without side effects. Only prints enrolled by libfprint
++ * are deleted: the sensor may be shared with another operating system. */
+ static void
+-elanmoc2_clear_storage_run_state (FpiSsm *ssm, FpDevice *device)
++elanmoc2_delete_run_state (FpiSsm *ssm, FpDevice *device)
+ {
+   FpiDeviceElanMoC2 *self = FPI_DEVICE_ELANMOC2 (device);
+ 
+-  g_autoptr(GByteArray) buffer_out = NULL;
+-  g_autoptr(GError) error = NULL;
+   g_autoptr(GBytes) buffer_in = g_steal_pointer (&self->buffer_in);
+ 
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+-    case CLEAR_STORAGE_WIPE_SENSOR:
+-      buffer_out = elanmoc2_prepare_cmd (self, &cmd_wipe_sensor);
+-      if (buffer_out == NULL)
+-        {
+-          fpi_ssm_next_state (ssm);
+-          break;
+-        }
+-      elanmoc2_cmd_transceive (device, &cmd_wipe_sensor, buffer_out);
+-      fp_info ("Sent sensor wipe command, sensor will hang for ~5 seconds");
+-      break;
+-
+-    case CLEAR_STORAGE_GET_NUM_ENROLLED:
+-      elanmoc2_perform_get_num_enrolled (self, ssm);
+-      break;
+-
+-    case CLEAR_STORAGE_CHECK_NUM_ENROLLED: {
+-        gsize buffer_in_len = g_bytes_get_size (buffer_in);
++    case DELETE_DELETE: {
++        FpPrint *print = NULL;
++        g_autoptr(GVariant) fpi_data = NULL;
++        g_autoptr(GVariant) user_id_v = NULL;
++        const guint8 *user_id = NULL;
++        guint8 finger_id = 0;
++        gsize user_id_len = 0;
++
++        fpi_device_get_delete_data (device, &print);
++        g_object_get (print, "fpi-data", &fpi_data, NULL);
++
++        if (fpi_data != NULL &&
++            g_variant_check_format_string (fpi_data, "(y@ay)", FALSE))
++          {
++            g_variant_get (fpi_data, "(y@ay)", &finger_id, &user_id_v);
++            user_id = g_variant_get_fixed_array (user_id_v, &user_id_len,
++                                                 sizeof (guint8));
++          }
+ 
+-        if (buffer_in_len == 0)
++        if (user_id_len <= strlen (ELANMOC2_USER_ID_PREFIX) ||
++            memcmp (user_id, ELANMOC2_USER_ID_PREFIX,
++                    strlen (ELANMOC2_USER_ID_PREFIX)) != 0)
+           {
+-            error =
+-              elanmoc2_get_num_enrolled_retry_or_error (self,
+-                                                        ssm,
+-                                                        CLEAR_STORAGE_GET_NUM_ENROLLED);
+-            if (error != NULL)
+-              {
+-                fpi_device_clear_storage_complete (device, g_steal_pointer (&error));
+-                fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+-              }
++            fpi_device_delete_complete (device,
++                                        fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
++            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+             break;
+           }
+ 
++        guint slot = (finger_id + self->delete_slot_tries) % ELANMOC2_MAX_PRINTS;
++        g_autoptr(GByteArray) buffer_out =
++          elanmoc2_prepare_cmd (self, &cmd_delete);
++        g_assert (buffer_out != NULL);
++        buffer_out->data[3] = 0xf0 | (slot + 5);
++        memcpy (&buffer_out->data[4], user_id,
++                MIN (cmd_delete.out_len - 4, user_id_len));
++        fp_info ("Deleting own finger from slot %d", slot);
++        elanmoc2_cmd_transceive (device, &cmd_delete, buffer_out);
++        break;
++      }
+ 
+-        /* It should take around 5 seconds to arrive here after the wipe sensor
+-         * command */
++    case DELETE_CHECK_DELETED: {
+         g_assert_nonnull (buffer_in);
+-        g_assert (buffer_in_len >= 2);
+-
++        g_assert (g_bytes_get_size (buffer_in) >= 2);
+         const guint8 *data_in = g_bytes_get_data (buffer_in, NULL);
+-        self->enrolled_num = data_in[1];
+ 
+-        if (self->enrolled_num == 0)
++        if (data_in[1] != 0 &&
++            ++self->delete_slot_tries < ELANMOC2_MAX_PRINTS)
+           {
+-            fpi_device_clear_storage_complete (device, NULL);
+-            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+-          }
+-        else
+-          {
+-            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+-                                              "Sensor erase requested but "
+-                                              "storage is not empty");
+-            fpi_device_clear_storage_complete (device, error);
+-            fpi_ssm_mark_failed (g_steal_pointer (&self->ssm),
+-                                 g_steal_pointer (&error));
++            fpi_ssm_jump_to_state (ssm, DELETE_DELETE);
+             break;
+           }
++        /* Refused in every slot: it is not on the sensor any more */
++        fp_info (data_in[1] == 0 ? "Finger deleted" : "Finger was not found");
++        fpi_device_delete_complete (device, NULL);
++        fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+         break;
+       }
+     }
+ }
+ 
+ static void
+-elanmoc2_clear_storage (FpDevice *device)
++elanmoc2_delete (FpDevice *device)
+ {
+   FpiDeviceElanMoC2 *self = FPI_DEVICE_ELANMOC2 (device);
+ 
+-  fp_info ("[elanmoc2] New clear storage operation");
+-  self->ssm = fpi_ssm_new (device, elanmoc2_clear_storage_run_state,
+-                           CLEAR_STORAGE_NUM_STATES);
+-  self->enrolled_num_retries = 0;
++  fp_info ("[elanmoc2] New delete operation");
++  self->delete_slot_tries = 0;
++  self->ssm = fpi_ssm_new (device, elanmoc2_delete_run_state,
++                           DELETE_NUM_STATES);
+   fpi_ssm_start (self->ssm, elanmoc2_ssm_completed_callback);
+ }
+ 
+@@ -1160,11 +1348,7 @@ fpi_device_elanmoc2_init (FpiDeviceElanMoC2 *self)
+ }
+ 
+ static const FpIdEntry elanmoc2_id_table[] = {
+-  {.vid = ELANMOC2_VEND_ID, .pid = 0x0c00, .driver_data = ELANMOC2_ALL_DEV},
+   {.vid = ELANMOC2_VEND_ID, .pid = 0x0c4c, .driver_data = ELANMOC2_ALL_DEV},
+-  {.vid = ELANMOC2_VEND_ID, .pid = 0x0c5e, .driver_data = ELANMOC2_DEV_0C5E},
+-  {.vid = ELANMOC2_VEND_ID, .pid = 0x0c7c, .driver_data = ELANMOC2_ALL_DEV},
+-  {.vid = ELANMOC2_VEND_ID, .pid = 0x0c90, .driver_data = ELANMOC2_ALL_DEV},
+   {.vid = 0, .pid = 0, .driver_data = 0}
+ };
+ 
+@@ -1188,14 +1372,13 @@ fpi_device_elanmoc2_class_init (FpiDeviceElanMoC2Class *klass)
+   dev_class->identify = elanmoc2_identify_verify;
+   dev_class->verify = elanmoc2_identify_verify;
+   dev_class->enroll = elanmoc2_enroll;
+-  dev_class->clear_storage = elanmoc2_clear_storage;
++  dev_class->delete = elanmoc2_delete;
+   dev_class->cancel = elanmoc2_cancel;
+ 
+   fpi_device_class_auto_initialize_features (dev_class);
+-  /* Prints are stored on the sensor, but listing and deleting single prints
+-   * is not implemented, so auto-initialization does not set STORAGE. With
+-   * STORAGE but without STORAGE_LIST, fprintd clears the sensor before the
+-   * first enrollment of a user. */
++  /* STORAGE makes fprintd delete a finger that is enrolled again. It also makes
++   * it try to clear the whole sensor before the first enrollment, which fails
++   * harmlessly: clear_storage is left out on purpose. */
+   dev_class->features |= FP_DEVICE_FEATURE_STORAGE;
+   dev_class->features |= FP_DEVICE_FEATURE_DUPLICATES_CHECK;
+   dev_class->features |= FP_DEVICE_FEATURE_UPDATE_PRINT;
+diff --git a/libfprint/drivers/elanmoc2/elanmoc2.h b/libfprint/drivers/elanmoc2/elanmoc2.h
+index 2a99089..1cf1036 100644
+--- a/libfprint/drivers/elanmoc2/elanmoc2.h
++++ b/libfprint/drivers/elanmoc2/elanmoc2.h
+@@ -37,7 +37,14 @@
+ #define ELANMOC2_DRIVER_FULLNAME "ELAN Match-on-Chip 2"
+ #define ELANMOC2_VEND_ID 0x04f3
+ 
++/* The sensor takes exactly 8 samples: it accepts a request for more, but then
++ * rejects every touch after the eighth (checked on 04f3:0c4c, firmware 3.4) */
+ #define ELANMOC2_ENROLL_TIMES 8
++#define ELANMOC2_ENROLL_PAUSE 600
++
++/* Unusable reads in a row before telling the user */
++#define ELANMOC2_QUIET_READS 4
++#define ELANMOC2_USER_ID_PREFIX "FP1-"
+ #define ELANMOC2_CMD_MAX_LEN 2
+ #define ELANMOC2_MAX_PRINTS 10
+ #define ELANMOC2_MAX_RETRIES 3
+@@ -114,7 +121,9 @@ static const Elanmoc2Cmd cmd_get_fw_ver = {
+ static const Elanmoc2Cmd cmd_finger_info = {
+   .cmd = {0xff, 0x12},
+   .out_len = 4,
+-  .in_len = 64,
++  /* 2 bytes and a 68-byte user ID. Reading less leaves the rest for the next
++   * command. */
++  .in_len = 70,
+   .ep_in = ELANMOC2_EP_CMD_IN,
+ };
+ 
+@@ -128,7 +137,7 @@ static const Elanmoc2Cmd cmd_get_enrolled_count = {
+ static const Elanmoc2Cmd cmd_abort = {
+   .cmd = {0xff, 0x02},
+   .out_len = 3,
+-  .in_len = 2,
++  .in_len = 0,
+   .ep_in = ELANMOC2_EP_CMD_IN,
+   .ssm_not_required = TRUE,
+ };
+@@ -147,6 +156,8 @@ static const Elanmoc2Cmd cmd_check_enroll_collision = {
+   .ep_in = ELANMOC2_EP_CMD_IN,
+ };
+ 
++/* The wipe command (ff 99) is left out on purpose: the sensor is shared with
++ * another operating system. */
+ static const Elanmoc2Cmd cmd_delete = {
+   .cmd = {0xff, 0x13},
+   .out_len = 72,
+@@ -154,13 +165,6 @@ static const Elanmoc2Cmd cmd_delete = {
+   .ep_in = ELANMOC2_EP_CMD_IN,
+ };
+ 
+-static const Elanmoc2Cmd cmd_wipe_sensor = {
+-  .cmd = {0xff, 0x99},
+-  .out_len = 3,
+-  .in_len = 0,
+-  .ep_in = ELANMOC2_EP_CMD_IN,
+-};
+-
+ 
+ enum IdentifyStates {
+   IDENTIFY_GET_NUM_ENROLLED,
+@@ -174,11 +178,8 @@ enum IdentifyStates {
+ enum EnrollStates {
+   ENROLL_GET_NUM_ENROLLED,
+   ENROLL_CHECK_NUM_ENROLLED,
+-  ENROLL_EARLY_REENROLL_CHECK,
+-  ENROLL_GET_ENROLLED_FINGER_INFO,
+-  ENROLL_ATTEMPT_DELETE,
+-  ENROLL_CHECK_DELETED,
+-  ENROLL_WIPE_SENSOR,
++  ENROLL_QUERY_SLOT,
++  ENROLL_CHECK_SLOT,
+   ENROLL_ENROLL,
+   ENROLL_CHECK_ENROLLED,
+   ENROLL_LATE_REENROLL_CHECK,
+@@ -187,9 +188,8 @@ enum EnrollStates {
+   ENROLL_NUM_STATES
+ };
+ 
+-enum ClearStorageStates {
+-  CLEAR_STORAGE_WIPE_SENSOR,
+-  CLEAR_STORAGE_GET_NUM_ENROLLED,
+-  CLEAR_STORAGE_CHECK_NUM_ENROLLED,
+-  CLEAR_STORAGE_NUM_STATES
++enum DeleteStates {
++  DELETE_DELETE,
++  DELETE_CHECK_DELETED,
++  DELETE_NUM_STATES
+ };

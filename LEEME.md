@@ -55,6 +55,17 @@ Efecto de KWin para las ventanas que dibujan su propio marco (Zen, Chrome, VS Co
 - `acceso/comun`: interfaz compartida; `acceso/bloqueo`: bloqueo (lo elige `PLASMA_DEFAULT_SHELL` solo para KWin); `acceso/greeter`: inicio de sesión (`acceso.sh` vuelve al de KDE si falla, cambia la versión 6.8 o se pulsa F12); `acceso/entrada`: paso al escritorio.
 - La distribución de teclado de la contraseña del disco sale de `XKBLAYOUT` en `/etc/vconsole.conf`.
 
+## Lector de huellas (`acceso/huella`)
+Solo para el ELAN `04f3:0c4c`, que libfprint oficial no admite. `PKGBUILD` compila un commit fijo del controlador `elanmoc2` y `sin-borrado.patch` le quita la orden de vaciar y solo le deja borrar huellas creadas por libfprint: el lector guarda también las huellas de otros sistemas y, sin el parche, fprintd lo vacía antes del primer registro. Instalar: `makepkg -si` ahí y `pacman -S fprintd`.
+- Bloqueo: kscreenlocker lanza `kde-fingerprint` en paralelo a la contraseña; el aviso sale solo cuando el lector espera un dedo.
+  Escucha desde que se bloquea, aunque la pantalla duerma o esté apagada; no hace falta mover el ratón. PAM se rinde a los 30 s y tarda unos 3 en volver a escuchar. Sin lector, tras 10 intentos solo insiste con la pantalla despierta. Se para al suspender y sigue al volver.
+- Huella de Windows: las registradas desde Arch acertaban muy poco, así que se usa la registrada en Windows. `lee-huella-windows.c` (`gcc … -lusb-1.0`, como root) lee el identificador de la cuenta de Windows, `enlaza.py` lo apunta como dedo de fprintd y el parche lo acepta. Repetirlo si se reinstala Windows. En Huella, `~/.config/tahoe/tahoe-huella.conf` con `windows=true` oculta los botones de registro.
+- sudo: `acceso/huella/sudo` va en `/etc/pam.d/sudo`. Tres intentos y 10 segundos, solo en terminal local.
+- Inicio de sesión: sin huella, porque la cartera de KDE se abre con la contraseña.
+- Registrar: aplicación Huella (`huella/`, `tahoe-huella`). Pide el dedo toque a toque y dice qué corregir. Para probarla sin lector: `pruebas/fprintd-falso.py` y `TAHOE_HUELLA_BUS=sesion`.
+- El lector contesta `40 ff` en todos los huecos, estén libres u ocupados: el registro usa el hueco siguiente a los que dice tener. El parche separa «sucio» (`remove-and-retry`) de «no cubre bastante» (`swipe-too-short`).
+- El registro pide 8 muestras: el lector no admite más (rechaza todos los toques desde el noveno). La pausa entre toques importa: sin ella lee el dedo a medio levantar y lo da por sucio. Repetir un dedo en Huella borra antes su registro del lector.
+
 ## Mission Control y gestos (`mision/`)
 Efecto de KWin solo en QML (`~/.local/share/kwin/effects/tahoe_mision`), sin compilar. `main.qml` lleva los gestos y el estado (`avance` 0-1), `Vista.qml` la pantalla, `Espacio.qml` el reparto de ventanas y `Franja.qml` los espacios. Sustituye a la vista general de KDE (Meta+W; Meta+Mayús+W para la app activa).
 Gestos: 3 o 4 dedos arriba/abajo/lados; pellizco de 4 o 5 (los manda al shell: `juntar` y `separar`).

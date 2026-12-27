@@ -1,0 +1,22 @@
+# libfprint con el controlador elanmoc2 (ELAN 04f3:0c4c) de la MR 330, sin ninguna orden de borrado.
+# Fork revisado: https://github.com/Knyllahsyhn/libfprint-elanmoc2, commit fijo + sin-borrado.patch
+pkgname=libfprint-tahoe-elanmoc2
+_commit=15a2980e8710facf021f7fdb529f38b8745d2b4c
+pkgver=1.94.100
+pkgrel=11
+pkgdesc="libfprint con elanmoc2 para ELAN 04f3:0c4c, sin borrar huellas de otros sistemas"
+url="https://github.com/Knyllahsyhn/libfprint-elanmoc2"
+arch=(x86_64)
+license=(LGPL-2.1-or-later)
+depends=(libgcc glib2 glibc libgudev libgusb openssl pixman)
+makedepends=(git glib2-devel gobject-introspection meson python-cairo python-gobject systemd)
+checkdepends=(cairo umockdev)
+provides=("libfprint=$pkgver" libfprint-2.so)
+conflicts=(libfprint)
+options=(!debug)
+source=("libfprint::git+$url.git#commit=$_commit" sin-borrado.patch)
+sha256sums=(SKIP ec2ad3127fe650e397219fcc3e36f6e11592e3a5d3b27347ea88a4efe9aa0920)
+prepare() { patch -d libfprint -p1 -i ../sin-borrado.patch; }
+build() { arch-meson libfprint build -D drivers=all -D installed-tests=false -D doc=false; nice meson compile -C build -j 6; }
+check() { nice meson test -C build --print-errorlogs --num-processes 4; }
+package() { meson install -C build --destdir "$pkgdir"; }
