@@ -40,6 +40,10 @@ How each piece works (in Spanish): [LEEME.md](LEEME.md).
 sudo arranque/marca.sh  # also on the boot screen, if you have it installed
 ```
 
+## Credits
+
+The idea for the calendar, the alarms and the AI usage in the menu bar comes from [arch-rice-dotfiles](https://github.com/GodGMN/arch-rice-dotfiles) by GodGMN ([@SergioGMN on X](https://x.com/SergioGMN)).
+
 ## Licence
 
 GPL-3.0. The wallpapers are original: `boveda.png` is AI-generated (Gemini) and the rest are drawn by code. Icons and cursor are from [MacTahoe](https://github.com/vinceliuice/MacTahoe-icon-theme) (GPL-3.0) and the typeface is [Inter](https://rsms.me/inter/) (OFL); the handwriting comes from the Hershey fonts (A. V. Hershey, U.S. National Bureau of Standards). Brands and logos belong to their owners. Not affiliated with Apple.

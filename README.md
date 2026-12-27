@@ -40,6 +40,10 @@ Cómo funciona cada pieza: [LEEME.md](LEEME.md).
 sudo arranque/marca.sh  # además, en la pantalla de arranque, si la tienes instalada
 ```
 
+## Créditos
+
+La idea del calendario, las alarmas y el uso de la IA en la barra viene de [arch-rice-dotfiles](https://github.com/GodGMN/arch-rice-dotfiles), de GodGMN ([@SergioGMN en X](https://x.com/SergioGMN)).
+
 ## Licencia
 
 GPL-3.0. Los fondos son propios: `boveda.png` está generado con IA (Gemini) y los demás, dibujados por código. Los iconos y el cursor son de [MacTahoe](https://github.com/vinceliuice/MacTahoe-icon-theme) (GPL-3.0) y la letra es [Inter](https://rsms.me/inter/) (OFL); el trazo manuscrito sale de las letras de Hershey (A. V. Hershey, U.S. National Bureau of Standards). Las marcas y logotipos son de sus dueños. Sin relación con Apple.
