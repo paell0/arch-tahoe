@@ -1,0 +1,9 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "Mismas esquinas, sombra y semáforo en las ventanas que dibujan su propio marco",
+        "EnabledByDefault": false,
+        "License": "GPL",
+        "Name": "Marcos Tahoe"
+    }
+}

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Consumo de Claude, Codex y Antigravity en JSON, para el panel de Tahoe.
+
+Cuota: se pregunta a las herramientas oficiales (claude /usage, codex app-server y agy usage); no gasta tokens.
+Tokens por día: se suman los registros que dejan en este ordenador. No sale nada a internet desde aquí.
+"""
+import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+
+CASA = Path.home()
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or CASA / ".claude")
+CODEX = Path(os.environ.get("CODEX_HOME") or CASA / ".codex")
+T3 = Path(os.environ.get("T3CODE_HOME") or CASA / ".t3")
+GEMINI = CASA / ".gemini"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or CASA / ".cache") / "tahoe"
+PARADO = CACHE / "claude-parado"
+DIAS = 30
+
+
+def programa(n):
+    return shutil.which(n) or shutil.which(n, path=str(CASA / ".local/bin"))
+
+
+def fecha_claude(t, ahora):
+    """«Dec 27, 2:30am» o «Jan 1, 2027, 12am» → segundos. Sin año, la más próxima por delante."""
+    t = re.sub(r"\s+", " ", t.strip())
+    m = re.match(r"(?:([A-Z][a-z]{2}) (\d+)(?:, (\d{4}))?(?:,| at) )?(\d+)(?::(\d+))?\s*([ap]m)$", t)
+    if not m:
+        return None
+    mes, dia, an, h, mi, ap = m.groups()
+    h = int(h) % 12 + (12 if ap == "pm" else 0)
+    base = datetime.fromtimestamp(ahora)
+    if not mes:
+        d = base.replace(hour=h, minute=int(mi or 0), second=0, microsecond=0)
+        return int((d if d > base else d + timedelta(days=1)).timestamp())
+    mes = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split().index(mes) + 1
+    d = datetime(int(an or base.year), mes, int(dia), h, int(mi or 0))
+    if not an and d < base - timedelta(days=2):
+        d = d.replace(year=d.year + 1)
+    return int(d.timestamp())
+
+
+def ventanas_claude(texto, ahora):
+    v = []
+    for l in texto.splitlines():
+        m = re.match(r"\s*Current (session|week)(?: \(([^)]*)\))?: (\d+(?:\.\d+)?)% used(.*)", l)
+        if not m:
+            continue
+        r = re.search(r"resets (.+?)(?: \([^)]*\))?\s*$", m[4])
+        semana = m[1] == "week"
+        v.append({"titulo": "5 horas" if not semana else "Semana" if m[2] in (None, "all models") else "Semana, " + m[2],
+                  "usado": float(m[3]), "minutos": 10080 if semana else 300,
+                  "renueva": fecha_claude(r[1], ahora) if r else None})
+    return v
+
+
+def claude():
+    p = {"id": "claude", "nombre": "Claude", "ventanas": []}
+    exe = programa("claude")
+    if not exe:
+        return {**p, "estado": "sin-programa"}
+    if not (CLAUDE / ".credentials.json").exists():
+        return {**p, "estado": "sin-sesion"}
+    if PARADO.exists():
+        return {**p, "estado": "parado"}
+    try:
+        s = subprocess.run([exe, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=40, cwd=CACHE)
+        d = json.loads(s.stdout)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return {**p, "estado": "error"}
+    # Si una versión futura tratara «/usage» como una pregunta, gastaría del plan: se para a la primera
+    if d.get("total_cost_usd") or d.get("num_turns"):
+        PARADO.write_text("«claude -p /usage» ha gastado tokens. Borra este archivo para volver a intentarlo.\n")
+        return {**p, "estado": "parado"}
+    p["ventanas"] = ventanas_claude(d.get("result") or "", time.time())
+    return {**p, "estado": "ok" if p["ventanas"] else "error"}
+
+
+def codex():
+    p = {"id": "codex", "nombre": "Codex", "ventanas": []}
+    exe = programa("codex")
+    if not exe:
+        return {**p, "estado": "sin-programa"}
+    if not (CODEX / "auth.json").exists():
+        return {**p, "estado": "sin-sesion"}
+    try:
+        h = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, encoding="utf-8", cwd=CACHE)
+    except OSError:
+        return {**p, "estado": "error"}
+    reloj = threading.Timer(25, h.kill)
+    reloj.start()
+
+    def di(o):
+        h.stdin.write(json.dumps(o) + "\n")
+        h.stdin.flush()
+    r = None
+    try:
+        di({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "tahoe", "title": "Tahoe", "version": "1"}}})
+        for l in h.stdout:
+            try:
+                m = json.loads(l)
+            except ValueError:
+                continue
+            if m.get("id") == 1:
+                di({"method": "initialized"})
+                di({"id": 2, "method": "account/rateLimits/read"})
+            elif m.get("id") == 2:
+                r = (m.get("result") or {}).get("rateLimits")
+                break
+    except OSError:
+        pass
+    finally:
+        reloj.cancel()
+        h.kill()
+        h.wait()
+    if not r:
+        return {**p, "estado": "error"}
+    for k in ("primary", "secondary"):
+        if w := r.get(k):
+            mi = w.get("windowDurationMins") or 0
+            t = "Semana" if mi == 10080 else f"{mi // 1440} días" if mi >= 2880 else f"{round(mi / 60)} horas" if mi else "Límite"
+            p["ventanas"].append({"titulo": t, "usado": float(w["usedPercent"]), "minutos": mi, "renueva": w.get("resetsAt")})
+    p["ventanas"].sort(key=lambda w: w["minutos"])
+    return {**p, "estado": "ok" if p["ventanas"] else "error"}
+
+
+def perfiles_antigravity():
+    """Carpetas de datos: las de T3 Code (una por cuenta) y las de la herramienta suelta."""
+    return [p for p in (*(T3 / "userdata/providers/antigravity").glob("*/antigravity-acp"), GEMINI / "antigravity-cli", GEMINI / "antigravity") if p.is_dir()]
+
+
+def programa_antigravity():
+    t = [p for p in (T3 / "tools/antigravity-acp").glob("*/versions/*/antigravity") if os.access(p, os.X_OK)]
+    return programa("agy") or (str(max(t, key=lambda p: p.stat().st_mtime)) if t else None)
+
+
+def antigravity():
+    p = {"id": "antigravity", "nombre": "Antigravity", "ventanas": []}
+    exe = programa_antigravity()
+    fichas = []
+    for d in perfiles_antigravity():
+        f = d / "antigravity-oauth-token"
+        if (d / "antigravity-oauth-token-unified-session").exists():
+            f = d / "antigravity-oauth-token-unified"
+        if f.is_file():
+            fichas.append(f)
+    if not exe or not fichas:
+        return {**p, "estado": "sin-sesion"}
+    ficha = max(fichas, key=lambda f: f.stat().st_mtime)
+    # Se pregunta con una copia de la sesión en una carpeta temporal en memoria: así no toca la que está usando T3 Code
+    with tempfile.TemporaryDirectory(prefix="tahoe-agy-", dir=os.environ.get("XDG_RUNTIME_DIR"), ignore_cleanup_errors=True) as casa:
+        d = Path(casa, ".gemini/antigravity-cli")
+        d.mkdir(parents=True, mode=0o700)
+        shutil.copyfile(ficha, d / ficha.name)
+        os.chmod(d / ficha.name, 0o600)
+        if ficha.name.endswith("-unified"):
+            (d / (ficha.name + "-session")).touch()
+        env = {**os.environ, "HOME": casa, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1", "AGY_ACP_FORCE_FILE_STORAGE": "1",
+               "AGY_CLI_DISABLE_AUTO_UPDATE": "true", "SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 0"} # lo último: que nunca abra el navegador
+        try:
+            r = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=30, cwd=casa, env=env)
+        except (subprocess.TimeoutExpired, OSError):
+            return {**p, "estado": "error"}
+    if r.returncode:
+        return {**p, "estado": "sin-sesion" if "sign in" in r.stderr.lower() else "error"}
+    p["ventanas"] = ventanas_antigravity(r.stdout)
+    return {**p, "estado": "ok" if p["ventanas"] else "error"}
+
+
+def ventanas_antigravity(texto):
+    """Dos grupos de modelos, cada uno con su semana y sus 5 horas. Los de Gemini son los principales."""
+    v = []
+    try:
+        d = json.loads(texto)
+        if d.get("status") != "SUCCESS":
+            return v
+        for g in d["command"]["data"]["groups"]:
+            for b in g.get("buckets") or []:
+                q = b.get("remaining_fraction")
+                if not isinstance(q, (int, float)):
+                    continue
+                t, m = {"5h": ("5 horas", 300), "weekly": ("Semana", 10080)}.get(b.get("window"), (b.get("name") or "Límite", 0))
+                if not (str(b.get("id")).startswith("gemini") or "gemini" in (g.get("name") or "").lower()):
+                    t = "Claude, " + {"Semana": "sem.", "5 horas": "5 h"}.get(t, t)
+                try:
+                    r = int(datetime.fromisoformat((b.get("reset_time") or "").replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    r = None
+                v.append({"titulo": t, "usado": round((1 - min(1, max(0, q))) * 100, 1), "minutos": m, "renueva": r if r and r > 0 else None})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return sorted(v, key=lambda w: (w["titulo"].startswith("Claude"), w["minutos"]))
+
+
+def campos(b):
+    """Campos de un mensaje protobuf: {número: [valores]}. Lanza ValueError si está cortado."""
+    r, n = {}, 0
+
+    def entero():
+        nonlocal n
+        v = d = 0
+        while True:
+            if n >= len(b) or d > 63:
+                raise ValueError("protobuf")
+            x = b[n]
+            n += 1
+            v |= (x & 127) << d
+            d += 7
+            if x < 128:
+                return v
+    while n < len(b):
+        e = entero()
+        t = e & 7
+        if t == 0:
+            v = entero()
+        elif t in (1, 2, 5):
+            l = entero() if t == 2 else 8 if t == 1 else 4
+            if n + l > len(b):
+                raise ValueError("protobuf")
+            v = b[n:n + l]
+            n += l
+        else:
+            raise ValueError("protobuf")
+        r.setdefault(e >> 3, []).append(v)
+    return r
+
+
+def filas_antigravity(f):
+    """Cada conversación es una base SQLite. El gasto está en gen_metadata y en steps, a menudo repetido: se une por identificador."""
+    dentro = lambda m, k: campos(m[k][0]) if isinstance(m.get(k, [0])[0], bytes) else {}
+    num = lambda m, k: v if isinstance(v := m.get(k, [0])[0], int) else 0
+
+    def hora(m):
+        return num(m, 1) or None
+    b = sqlite3.connect(f.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        hay = {x for x, in b.execute("select name from sqlite_master where type='table'")}
+        inicio = None
+        if "trajectory_metadata_blob" in hay:
+            for d, in b.execute("select data from trajectory_metadata_blob"):
+                inicio = inicio or hora(dentro(campos(d), 2))
+        visto, sale = {}, []
+        for tabla, col, paso in (("gen_metadata", "data", False), ("steps", "metadata", True)):
+            if tabla not in hay:
+                continue
+            for i, (d,) in enumerate(b.execute(f"select {col} from {tabla} order by idx")):
+                if not d:
+                    continue
+                m = campos(d)
+                if not paso:
+                    m = dentro(m, 1)
+                t = (hora(dentro(m, 8)) or hora(dentro(m, 1))) if paso else hora(dentro(dentro(m, 9), 4))
+                usos = [campos(m[k][0]) for k in ((9,) if paso else (4,)) if isinstance(m.get(k, [0])[0], bytes)]
+                for x in m.get(28 if paso else 17, []): # reintentos
+                    if isinstance(x, bytes) and isinstance((y := campos(x)).get(2, [0])[0], bytes):
+                        usos.append(campos(y[2][0]))
+                for j, u in enumerate(usos):
+                    fila = [num(u, 2) + num(u, 4), num(u, 5), max(num(u, 3), num(u, 9) + num(u, 10))]
+                    if not sum(fila):
+                        continue
+                    claves = [f"{k}:{u[k][0].decode('utf-8', 'replace').strip()}" for k in (11, 12, 7) if isinstance(u.get(k, [0])[0], bytes) and u[k][0].strip()]
+                    igual = next((visto[k] for k in claves if k in visto), None)
+                    if igual is None:
+                        igual = {"clave": "a:" + (claves[0] if claves else f"{f.stem}:{tabla}:{i}:{j}"), "t": t, "n": fila}
+                        sale.append(igual)
+                    else:
+                        igual["t"] = igual["t"] or t
+                    for k in claves:
+                        visto[k] = igual
+        for x in sale:
+            yield (x["clave"], datetime.fromtimestamp(x["t"] or inicio or f.stat().st_mtime).isoformat(), *x["n"])
+    finally:
+        b.close()
+
+
+def filas_claude(l):
+    if '"usage"' not in l or '"assistant"' not in l:
+        return
+    d = json.loads(l)
+    m = d.get("message") or {}
+    u = m.get("usage")
+    if d.get("type") != "assistant" or not u or m.get("model") == "<synthetic>":
+        return
+    yield (f"c:{m.get('id')}:{d.get('requestId')}", d["timestamp"], (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
+           u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0)
+
+
+def filas_codex(l):
+    if '"token_usage_record"' in l or '"latest_token_usage_record"' in l:
+        d = json.loads(l)
+        p = d.get("payload") or {}
+        p = p if d.get("type") == "token_usage_record" else p.get("latest_token_usage_record") if d.get("type") == "compacted" else None
+        if p and p.get("usage") and p.get("response_id"):
+            yield fila_codex("r:" + p["response_id"], d["timestamp"], p["usage"])
+    elif '"token_count"' in l:
+        d = json.loads(l)
+        p = d.get("payload") or {}
+        i = p.get("info") or {}
+        u, t = i.get("last_token_usage"), i.get("total_token_usage")
+        if p.get("type") == "token_count" and u and t: # versiones antiguas: el total acumulado identifica la respuesta
+            yield fila_codex(f"x:{t.get('input_tokens')}:{t.get('cached_input_tokens')}:{t.get('output_tokens')}", d["timestamp"], u)
+
+
+def fila_codex(clave, hora, u):
+    c = u.get("cached_input_tokens") or 0
+    return clave, hora, max(0, (u.get("input_tokens") or 0) - c), c, u.get("output_tokens") or 0
+
+
+def abrir(f, desde):
+    """Codex comprime las sesiones que ya no se usan; esas se leen enteras una sola vez."""
+    if f.suffix != ".zst":
+        g = f.open("rb")
+        g.seek(desde)
+        return g
+    try:
+        from compression import zstd # Python 3.14
+        return zstd.open(f, "rb")
+    except ImportError:
+        import io, zstandard
+        return io.BufferedReader(zstandard.open(f, "rb"))
+
+
+def dias():
+    b = sqlite3.connect(CACHE / "consumo.db", timeout=30)
+    b.executescript("""create table if not exists uso(clave text primary key, prov text, dia text, nuevo int, cache int, salida int) without rowid;
+        create table if not exists fichero(ruta text primary key, leido int, registro int);""")
+    hoy = datetime.now().date()
+    corte = time.time() - (DIAS + 1) * 86400
+    for prov, raiz, filas in (("claude", CLAUDE / "projects", filas_claude), ("codex", CODEX / "sessions", filas_codex), ("codex", CODEX / "archived_sessions", filas_codex)):
+        for f in raiz.rglob("*.jsonl*") if raiz.is_dir() else ():
+            try:
+                if f.suffix not in (".jsonl", ".zst") or (e := f.stat()).st_mtime < corte:
+                    continue
+                r = b.execute("select leido, registro from fichero where ruta=?", (str(f),)).fetchone()
+                desde, registro = r if r and r[0] <= e.st_size else (0, 0)
+                if desde == e.st_size:
+                    continue
+                nuevas = []
+                with abrir(f, desde) as g: # solo lo añadido desde la última vez, y hasta la última línea completa
+                    for l in g:
+                        if not l.endswith(b"\n"):
+                            break
+                        desde += len(l)
+                        try:
+                            for k, t, n, c, s in filas(l.decode("utf-8", "replace")):
+                                nuevas.append((k, prov, datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone().date().isoformat(), n, c, s))
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            continue
+                # Las versiones nuevas de Codex apuntan cada respuesta de las dos formas: vale la que lleva identificador
+                registro = int(registro or any(x[0].startswith("r:") for x in nuevas))
+                b.executemany("""insert into uso values(?,?,?,?,?,?) on conflict(clave) do update set
+                    nuevo=max(nuevo,excluded.nuevo), cache=max(cache,excluded.cache), salida=max(salida,excluded.salida)""",
+                    [x for x in nuevas if not (registro and x[0].startswith("x:"))])
+                b.execute("insert or replace into fichero values(?,?,?)", (str(f), e.st_size if f.suffix == ".zst" else desde, registro))
+                b.commit()
+            except (OSError, EOFError, ImportError):
+                continue
+            except Exception as x: # un comprimido a medias no debe tumbar el resto
+                if "zstd" not in type(x).__name__.lower():
+                    raise
+    for raiz in perfiles_antigravity():
+        for f in (raiz / "conversations").glob("*.db"):
+            try:
+                w = Path(str(f) + "-wal")
+                e, x = f.stat(), w.stat() if w.exists() else None
+                if max(e.st_mtime, x.st_mtime if x and x.st_size else 0) < corte:
+                    continue
+                marca = (e.st_mtime_ns ^ e.st_size ^ ((x.st_mtime_ns ^ x.st_size) if x and x.st_size else 0)) & (2 ** 62 - 1)
+                if b.execute("select 1 from fichero where ruta=? and leido=?", (str(f), marca)).fetchone():
+                    continue
+                b.executemany("""insert into uso values(?,'antigravity',?,?,?,?) on conflict(clave) do update set
+                    nuevo=max(nuevo,excluded.nuevo), cache=max(cache,excluded.cache), salida=max(salida,excluded.salida)""",
+                    [(k, t[:10], n, c, s) for k, t, n, c, s in filas_antigravity(f)])
+                b.execute("insert or replace into fichero values(?,?,0)", (str(f), marca))
+                b.commit()
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                b.rollback()
+    r = {(hoy - timedelta(days=i)).isoformat(): {} for i in range(DIAS - 1, -1, -1)}
+    b.execute("delete from uso where dia < ?", ((hoy - timedelta(days=60)).isoformat(),))
+    b.commit()
+    for d, p, n, c, s in b.execute("select dia, prov, sum(nuevo), sum(cache), sum(salida) from uso where dia >= ? group by 1, 2", (min(r),)):
+        if d in r:
+            r[d][p] = {"nuevo": n, "cache": c, "salida": s}
+    b.close()
+    return [{"dia": d, **v} for d, v in r.items()]
+
+
+def entrar(que):
+    """Abre el inicio de sesión de la propia herramienta en la terminal."""
+    exe = programa(que)
+    os.execv(exe, [exe, "auth", "login"] if que == "claude" else [exe, "login"])
+
+
+def main():
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor() as e:
+        p, d = [e.submit(f) for f in (claude, codex, antigravity)], e.submit(dias)
+        print(json.dumps({"hora": int(time.time()), "proveedores": [x.result() for x in p], "dias": d.result()}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) == 3 and sys.argv[1] == "--entrar" and sys.argv[2] in ("claude", "codex"):
+        entrar(sys.argv[2])
+    main()

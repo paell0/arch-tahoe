@@ -1,0 +1,5 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": { "Id": "org.tahoe.entrada", "Name": "Entrada Tahoe", "Description": "Paso suave del inicio de sesión al escritorio", "License": "GPL", "Version": "1.0" },
+    "X-Plasma-APIVersion": "2"
+}

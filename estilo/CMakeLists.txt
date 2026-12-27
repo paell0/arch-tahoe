@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+project(tahoe-estilo CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+find_package(KF6WindowSystem REQUIRED)
+add_library(tahoeestilo MODULE estilo.cpp)
+set_target_properties(tahoeestilo PROPERTIES PREFIX "")
+target_link_libraries(tahoeestilo Qt6::Core Qt6::Gui Qt6::Widgets KF6::WindowSystem)
+# Sin enlace perezoso: al cerrarse un programa, Qt borra el estilo cuando ya no se pueden buscar funciones
+target_link_options(tahoeestilo PRIVATE -Wl,-z,now)

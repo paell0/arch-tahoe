@@ -1,0 +1,45 @@
+#!/bin/bash
+# Autofirma con los certificados de Zen. El lanzador del paquete solo conoce los perfiles de Firefox
+# y se rompe con los espacios de «Default (release)». Lo usa ~/.local/share/applications/autofirma.desktop.
+ini=${AFIRMA_NSS_PROFILES_INI:-${XDG_CONFIG_HOME:-$HOME/.config}/zen/profiles.ini}
+java=/usr/lib/jvm/java-17-openjdk/bin/java
+ca=$HOME/.afirma/Autofirma/AutoFirma_ROOT.cer; pfx=$HOME/.afirma/Autofirma/autofirma.pfx
+
+# Certificado para que la web hable con Autofirma por wss://127.0.0.1: lo genera el código del paquete
+if [ ! -r "$ca" ] || [ ! -r "$pfx" ]; then
+  (umask 077; source <(sed '/^# If any required/,$d' /usr/bin/autofirma) && do_init) >&2
+  nueva=1
+fi
+# Zen debe confiar en él. Se compara la huella por si se ha regenerado
+if [ -r "$ca" ] && [ -r "$ini" ]; then
+  huella=$(openssl x509 -in "$ca" -noout -fingerprint -sha256 2>/dev/null || openssl x509 -inform der -in "$ca" -noout -fingerprint -sha256)
+  while IFS= read -r p; do
+    [ "${p#/}" = "$p" ] && p=$(dirname "$ini")/$p
+    [ -r "$p/cert9.db" ] || continue
+    [ "$(certutil -L -d "sql:$p" -n "AutoFirma ROOT" -a 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" = "$huella" ] && continue
+    certutil -D -d "sql:$p" -n "AutoFirma ROOT" 2>/dev/null
+    certutil -A -d "sql:$p" -n "AutoFirma ROOT" -t C,, -i "$ca" </dev/null >&2 || echo "autofirma-zen: no pude añadir el certificado a $p" >&2
+  done < <(sed -n 's/^Path=//p' "$ini")
+fi
+
+# Almacén «Mozilla / Firefox» también cuando llama una web: si no, busca el de Chrome. Se respeta lo que se elija en Preferencias
+pref=$HOME/.java/.userPrefs/es/gob/afirma/standalone/ui/preferences/prefs.xml
+if ! grep -q defaultKeystore "$pref" 2>/dev/null; then
+  mkdir -p "$(dirname "$pref")"
+  otras=$(grep '<entry ' "$pref" 2>/dev/null | grep -v useDefaultStoreInBrowserCalls)
+  cat > "$pref" <<X
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE map SYSTEM "http://java.sun.com/dtd/preferences.dtd">
+<map MAP_XML_VERSION="1.0">
+$otras
+  <entry key="defaultKeystore" value="MOZ_UNI"/>
+  <entry key="useDefaultStoreInBrowserCalls" value="true"/>
+</map>
+X
+fi
+
+export AFIRMA_NSS_PROFILES_INI=$ini
+export GTK_THEME=Adwaita:light  # Autofirma pinta fondos blancos fijos: en oscuro no se lee el texto
+exec "$java" -Des.gob.afirma.keystores.mozilla.UseEnvironmentVariables=true -Dawt.useSystemAAFontSettings=on \
+  -Dswing.systemlaf=com.sun.java.swing.plaf.gtk.GTKLookAndFeel \
+  -jar /usr/share/java/autofirma/autofirma.jar "$@"

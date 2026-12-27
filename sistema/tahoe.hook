@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = kwin
+Target = kdecoration
+Target = layer-shell-qt
+Target = qt6-declarative
+
+[Action]
+Description = Recompilando el cristal, las ventanas y el inicio de Tahoe...
+When = PostTransaction
+Exec = /usr/local/lib/tahoe/recompilar.sh

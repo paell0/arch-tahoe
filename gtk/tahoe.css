@@ -1,0 +1,15 @@
+/* Menús de las aplicaciones GTK como los de macOS. El fondo es liso a propósito: KWin (tahoe_cristal) lo cambia por cristal. */
+menu, .menu, .context-menu {
+  border-radius: 13px; padding: 5px; border: none; background-image: none; background-color: @theme_bg_color;
+}
+menu menuitem, .menu menuitem, .context-menu menuitem {
+  border-radius: 8px; padding: 3px 11px; min-height: 18px; border: none; margin: 0;
+}
+menu menuitem:hover, .menu menuitem:hover, .context-menu menuitem:hover {
+  background-image: none; background-color: @theme_selected_bg_color; color: @theme_selected_fg_color; border: none; box-shadow: none;
+}
+/* Sin «> *»: el submenú también cuelga del elemento y heredaría el texto blanco */
+menu menuitem:hover > label, menu menuitem:hover > box, menu menuitem:hover > box label, menu menuitem:hover > accelerator, menu menuitem:hover > arrow, menu menuitem:hover > check, menu menuitem:hover > radio { color: @theme_selected_fg_color; }
+menu menuitem > menu, menu menuitem menu menuitem:not(:hover):not(:disabled) > label, menu menuitem menu menuitem:not(:hover):not(:disabled) > check { color: @theme_fg_color; }
+menu separator, .menu separator, .context-menu separator { margin: 5px 11px; min-height: 1px; background-color: alpha(@theme_fg_color, .15); }
+menu menuitem check, menu menuitem radio { background: none; border: none; box-shadow: none; color: inherit; }

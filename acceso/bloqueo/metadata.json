@@ -1,0 +1,5 @@
+{
+    "KPackageStructure": "Plasma/Shell",
+    "KPlugin": { "Id": "org.tahoe.bloqueo", "Name": "Bloqueo Tahoe", "Description": "Pantalla de bloqueo", "License": "GPL", "Version": "1.0" },
+    "X-Plasma-APIVersion": "2"
+}

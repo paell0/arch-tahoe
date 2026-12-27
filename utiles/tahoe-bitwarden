@@ -1,0 +1,12 @@
+#!/bin/bash
+# Primer inicio de sesión de la herramienta de Bitwarden que usa el panel de contraseñas (Meta+Mayús+P).
+# La contraseña maestra la pide la propia herramienta; aquí no se guarda ni se muestra nada.
+echo "Conectar Bitwarden con el panel de contraseñas"; echo
+read -rp "¿Tu cuenta es del servidor europeo (vault.bitwarden.eu)? Si no lo sabes, pulsa Intro. [s/N] " r
+case $r in [sS]*) s=https://vault.bitwarden.eu;; *) s=https://vault.bitwarden.com;; esac
+[ -n "$TAHOE_BW_SERVIDOR" ] && s=$TAHOE_BW_SERVIDOR
+bw config server "$s" >/dev/null 2>&1
+echo
+if bw login --raw >/dev/null; then echo; echo "Listo. Cierra esta ventana y pulsa Meta+Mayús+P en cualquier aplicación."
+else echo; echo "No se ha podido iniciar sesión. Vuelve a intentarlo desde el panel."; fi
+read -rp "Pulsa Intro para cerrar. "

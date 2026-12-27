@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-360 -360 2640 1920" width="2640" height="1920" preserveAspectRatio="xMidYMid slice">
+<defs><filter id="d" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="85"/></filter></defs>
+<rect x="-360" y="-360" width="2640" height="1920" fill="#050403"/>
+<ellipse cx="150" cy="40" rx="620" ry="190" fill="#2f74c9" opacity="0.95" filter="url(#d)"/>
+<ellipse cx="900" cy="-20" rx="620" ry="170" fill="#8fa3b5" opacity="0.9" filter="url(#d)"/>
+<ellipse cx="1650" cy="40" rx="480" ry="230" fill="#c9b8a8" opacity="0.9" filter="url(#d)"/>
+<ellipse cx="420" cy="330" rx="420" ry="130" fill="#5a5410" opacity="0.75" filter="url(#d)"/>
+<ellipse cx="150" cy="620" rx="380" ry="260" fill="#5b3a08" opacity="0.85" filter="url(#d)"/>
+<ellipse cx="800" cy="520" rx="560" ry="210" fill="#6b3f07" opacity="0.95" filter="url(#d)"/>
+<ellipse cx="1330" cy="330" rx="330" ry="170" fill="#0d2c66" opacity="0.95" filter="url(#d)"/>
+<ellipse cx="1780" cy="330" rx="260" ry="170" fill="#0c1f4d" opacity="0.9" filter="url(#d)"/>
+<ellipse cx="1500" cy="760" rx="420" ry="260" fill="#4a3408" opacity="0.9" filter="url(#d)"/>
+<ellipse cx="1800" cy="690" rx="230" ry="190" fill="#6d2a10" opacity="0.8" filter="url(#d)"/>
+<ellipse cx="1520" cy="980" rx="260" ry="200" fill="#2c3a12" opacity="0.7" filter="url(#d)"/>
+<ellipse cx="640" cy="340" rx="150" ry="120" fill="#050403" opacity="0.9" filter="url(#d)"/>
+<ellipse cx="760" cy="1010" rx="620" ry="230" fill="#000" opacity=".95" filter="url(#d)"/>
+</svg>

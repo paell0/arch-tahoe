@@ -1,0 +1,22 @@
+#!/bin/bash
+# Cierra la sesión y arranca Windows una sola vez. El siguiente reinicio vuelve a Arch.
+#   tahoe-windows --hay   dice «si» si el cargador ofrece Windows
+#   tahoe-windows         reinicia en Windows
+E=auto-windows
+L="busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager"
+P="busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager"
+hay(){ $P BootLoaderEntries 2>/dev/null | grep -q "\"$E\""; }
+aviso(){ notify-send -a Tahoe -i system-reboot "No se ha reiniciado en Windows" "$1"; }
+[ "$1" = --hay ] && { hay && echo si; exit 0; }
+hay || { aviso "El cargador de arranque no encuentra Windows."; exit 1; }
+$L SetRebootToBootLoaderEntry s $E || { aviso "El sistema no ha permitido elegir Windows."; exit 1; }
+anular(){ $L SetRebootToBootLoaderEntry s ""; }
+${TAHOE_CERRAR:-busctl --user call org.kde.Shutdown /Shutdown org.kde.Shutdown logoutAndReboot} || { anular; aviso "KDE no ha podido cerrar la sesión."; exit 1; }
+# Si una aplicación cancela el cierre (cambios sin guardar), plasma-shutdown termina y la sesión sigue:
+# hay que anular la elección o el próximo reinicio iría a Windows sin haberlo pedido.
+trap '' HUP
+sleep 2
+while busctl --user status org.kde.Shutdown >/dev/null 2>&1; do sleep 1; done
+sleep 5
+[ "$($P PreparingForShutdown)" = "b true" ] && exit 0
+anular && aviso "Se ha cancelado el cierre de la sesión. El próximo reinicio será normal."

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Tahoe
+Description=Logotipo y barra sobre negro, con la contraseña del disco
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/tahoe
+ScriptFile=/usr/share/plymouth/themes/tahoe/tahoe.script

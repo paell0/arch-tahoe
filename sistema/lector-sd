@@ -1,0 +1,13 @@
+#!/bin/sh
+# El lector de tarjetas avisa «despierta» al apagarse y cancela la suspensión.
+# Se descarga antes de dormir y vuelve al despertar. Con una tarjeta puesta no se toca.
+W=/sys/power/wakeup_count
+case $1 in
+  pre)
+    ls /dev/mmcblk* >/dev/null 2>&1 || modprobe -r rtsx_pci_sdmmc
+    # Descargarlo también cuenta como aviso, y KDE ya ha pedido al núcleo que los vigile (escribiendo la cuenta en W).
+    # Escribir una cuenta que no coincide da error y apaga esa vigilancia: es lo que se busca.
+    sleep .2; echo $(($(cat $W) + 1000000)) 2>/dev/null > $W || : ;;
+  post) modprobe rtsx_pci_sdmmc ;;
+esac
+exit 0

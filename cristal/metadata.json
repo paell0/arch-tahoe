@@ -1,0 +1,9 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "Cristal con refracción para el escritorio Tahoe",
+        "EnabledByDefault": false,
+        "License": "GPL",
+        "Name": "Cristal líquido"
+    }
+}

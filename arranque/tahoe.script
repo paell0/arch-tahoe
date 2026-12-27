@@ -1,0 +1,128 @@
+// Arranque de Tahoe: E.P se escribe solo, como el «hello»; después la barra o la contraseña del disco
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+ancho = Window.GetWidth();
+alto = Window.GetHeight();
+modo = Plymouth.GetMode();
+
+fun pieza(archivo, x, y, z) {
+    local.p;
+    p.imagen = Image(archivo);
+    p.dibujo = Sprite(p.imagen);
+    p.dibujo.SetPosition(x, y, z);
+    return p;
+}
+fun centrada(archivo, y, z) {
+    local.i = Image(archivo);
+    return pieza(archivo, Math.Int((ancho - i.GetWidth()) / 2), y, z);
+}
+
+fondoImagen = Image("fondo.png");
+fondo = Sprite(fondoImagen.Scale(ancho, alto));
+fondo.SetPosition(0, 0, -100);
+
+pasos = 48;
+for (i = 0; i < pasos; i++) escritura[i] = Image("ep" + i + ".png");
+logo.imagen = escritura[0];
+logo.dibujo = Sprite();
+logo.dibujo.SetPosition(Math.Int((ancho - logo.imagen.GetWidth()) / 2), Math.Int(alto * 0.36), 10);
+latido = 0;
+fun escribir() {
+    // 50 latidos por segundo, un paso cada dos: unos dos segundos
+    if (latido > pasos * 2) return;
+    local.n = Math.Int(latido / 2);
+    if (n > pasos - 1) n = pasos - 1;
+    logo.dibujo.SetImage(escritura[n]);
+    global.latido = latido + 1;
+}
+
+// Barra: extremos redondos y centro que se estira
+barraAncho = 240;
+barraX = Math.Int((ancho - barraAncho) / 2);
+barraY = Math.Int(alto * 0.36) + logo.imagen.GetHeight() + 74;
+carril = pieza("carril.png", barraX, barraY, 10);
+izq = pieza("izq.png", barraX, barraY, 11);
+der = pieza("der.png", barraX, barraY, 11);
+medioImagen = Image("medio.png");
+medio.dibujo = Sprite();
+avance = 0;
+
+fun pintarBarra(ver) {
+    carril.dibujo.SetOpacity(ver);
+    izq.dibujo.SetOpacity(ver * (avance > 0.004));
+    der.dibujo.SetOpacity(ver * (avance > 0.004));
+    medio.dibujo.SetOpacity(ver * (avance > 0.004));
+    local.n = Math.Int((barraAncho - 6) * avance);
+    if (n < 1) n = 1;
+    medio.dibujo.SetImage(medioImagen.Scale(n, 6));
+    medio.dibujo.SetPosition(barraX + 3, barraY, 11);
+    der.dibujo.SetPosition(barraX + 3 + n, barraY, 11);
+}
+
+// Contraseña
+campo = centrada("campo.png", barraY - 16, 20);
+pista = pieza("pista.png", campo.dibujo.GetX() + 18, barraY - 16, 21);
+mal = centrada("mal.png", barraY + 34, 20);
+mayus = centrada("mayus.png", barraY + 60, 20);
+punto = Image("punto.png");
+for (i = 0; i < 24; i++) {
+    puntos[i] = Sprite(punto);
+    puntos[i].SetPosition(campo.dibujo.GetX() + 20 + i * 11, barraY - 16 + Math.Int((campo.imagen.GetHeight() - punto.GetHeight()) / 2), 22);
+}
+pidiendo = 0;
+intentos = 0;
+
+fun pintarCampo(cuantos) {
+    campo.dibujo.SetOpacity(pidiendo);
+    pista.dibujo.SetOpacity(pidiendo * (cuantos == 0));
+    mal.dibujo.SetOpacity(pidiendo * (intentos > 0) * (cuantos == 0));
+    for (i = 0; i < 24; i++) puntos[i].SetOpacity(pidiendo * (i < cuantos));
+}
+fun pedir(texto, cuantos) {
+    global.pidiendo = 1;
+    pintarBarra(0);
+    pintarCampo(cuantos);
+}
+fun normal() {
+    if (pidiendo) { global.intentos = intentos + 1; global.corre = 1; global.avance = 0; global.velocidad = 0; }
+    global.pidiendo = 0;
+    pintarCampo(0);
+}
+// Avance propio: velocidad casi constante, frenada cerca de «tope» y adelantada si se queda por detrás de «suelo».
+// Los pasos vienen de systemd. Tiempos medidos: 2 s descifrando y 4 s de servicios.
+corre = 0; suelo = 0; tope = 0.42; velocidad = 0; fin = 0; espera = 0;
+fun paso(nombre) {
+    if (nombre == "systemd-cryptsetup@root.service" || nombre == "plymouth-switch-root.service") { global.suelo = 0.36; global.tope = 0.82; }
+    if (nombre == "home.mount") global.suelo = 0.52;
+    if (nombre == "boot.mount") { global.suelo = 0.70; global.tope = 0.96; }
+    if (nombre == "dbus-broker.service") global.suelo = 0.84;
+    if (nombre == "tahoe-fin") global.fin = 1;
+}
+fun avanzar() {
+    if (modo != "boot" || pidiendo) return;
+    // sin contraseña que pedir, la barra sale sola al terminar de escribirse el nombre
+    if (!corre) { global.espera = espera + 1; if (espera < 110) return; global.corre = 1; }
+    if (fin) global.avance = avance + (1 - avance) * 0.16 + 0.004;
+    else {
+        local.meta = 0.0034;
+        if (avance < suelo) meta = 0.0034 + (suelo - avance) * 0.06;
+        local.hueco = (tope - avance) / 0.12;
+        if (hueco < 1) meta = meta * hueco;
+        if (meta < 0) meta = 0;
+        global.velocidad = velocidad + (meta - velocidad) * 0.08;
+        global.avance = avance + velocidad;
+    }
+    if (avance > 1) global.avance = 1;
+    pintarBarra(1);
+}
+fun refrescar() {
+    escribir();
+    avanzar();
+    mayus.dibujo.SetOpacity(pidiendo * Plymouth.GetCapslockState());
+}
+pintarCampo(0);
+pintarBarra(0);
+Plymouth.SetDisplayPasswordFunction(pedir);
+Plymouth.SetDisplayNormalFunction(normal);
+Plymouth.SetUpdateStatusFunction(paso);
+Plymouth.SetRefreshFunction(refrescar);
