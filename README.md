@@ -23,7 +23,7 @@ less sistema/instalar.sh   # trae arreglos propios de mi portátil: quita lo que
 sudo sistema/instalar.sh   # cristal, ventanas e inicio de sesión
 ```
 
-¿Prefieres que lo haga una IA? Hay un [texto listo para pegar](https://arch.epastor.es/#ia) que le pide comprobar tu equipo, hacer una copia y dejar fuera lo que no te sirva.
+¿Prefieres que lo haga una IA? Hay un [texto listo para pegar](https://arch.epastor.es/#ia) que le pide seguir [INSTALAR-CON-IA.md](INSTALAR-CON-IA.md): comprobar tu equipo, hacer una copia y dejar fuera lo que no te sirva.
 
 Cierra la sesión y vuelve a entrar. Para deshacerlo, `./volver-a-kde.sh`.
 

@@ -23,7 +23,7 @@ less sistema/instalar.sh   # carries fixes specific to my laptop: remove what yo
 sudo sistema/instalar.sh   # glass, windows and login screen
 ```
 
-Prefer to let an AI do it? There is a [ready-to-paste text](https://arch.epastor.es/en/#ia) that tells it to check your computer, make a backup and leave out what you don't need.
+Prefer to let an AI do it? There is a [ready-to-paste text](https://arch.epastor.es/en/#ia) that tells it to follow [INSTALL-WITH-AI.md](INSTALL-WITH-AI.md): check your computer, make a backup and leave out what you don't need.
 
 Log out and back in. To undo it, `./volver-a-kde.sh`.
 
